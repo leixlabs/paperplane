@@ -150,6 +150,8 @@ $('btnProbe').addEventListener('click', async (e) => {
       setStatus(el, '✓ 模型已就绪，可离线生成摘要', 'ok');
     } else if (res.availability === 'downloadable') {
       setStatus(el, '! 模型未下载，首次点击图标会自动下载', 'busy');
+    } else if (res.availability === 'language-unsupported') {
+      setStatus(el, '! 当前输出语言不受内置 AI 支持，将使用本地抽取式摘要', 'busy');
     } else {
       setStatus(el, '✕ 不可用，将使用本地启发式降级', 'err');
     }

@@ -12,7 +12,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg.type !== 'string') return false;
 
   if (msg.type === 'L2T_AI_AVAILABILITY') {
-    getAvailability()
+    getAvailability(msg.settings || {})
       .then((res) => sendResponse({ ok: true, ...res }))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;

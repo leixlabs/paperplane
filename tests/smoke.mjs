@@ -195,7 +195,7 @@ const a = 1 * 2;
   ok('摘要类型与长度配置在降级引擎上生效');
 }
 
-/* ── 9. outputLanguage 白名单（Chrome 内置 AI） ────────── */
+/* ── 9. outputLanguage：不支持的语言不走内置 AI，支持的语言必须显式声明 ── */
 {
   const base = {
     summaryType: 'key-points', summaryLength: 'medium', summaryFormat: 'markdown',
@@ -203,15 +203,13 @@ const a = 1 * 2;
   };
   const text = '这是一段足够长的中文正文，用来触发一次真实的摘要调用。'.repeat(30);
 
-  const calls = [];      // create() 的参数
-  const sumCalls = [];   // summarize() 的参数
+  const calls = [];       // create() 的参数
+  const sumCalls = [];    // summarize() 的参数
+  const availCalls = [];  // availability() 的参数
   const stubApi = (onCreate) => {
     globalThis.Summarizer = {
-      availability: async () => 'available',
-      create: async (opts) => {
-        calls.push(opts);
-        return onCreate(opts);
-      },
+      availability: async (opts) => { availCalls.push(opts); return 'available'; },
+      create: async (opts) => { calls.push(opts); return onCreate(opts); },
     };
   };
   const okSession = () => ({
@@ -220,45 +218,76 @@ const a = 1 * 2;
   });
 
   const ai = await import('../src/offscreen/ai.js');
-  const reset = () => { ai.disposeSessions(); calls.length = 0; sumCalls.length = 0; };
+  const reset = () => { ai.disposeSessions(); calls.length = 0; sumCalls.length = 0; availCalls.length = 0; };
 
-  // zh 不在白名单 → 绝不能传 outputLanguage，否则请求直接 abort
+  // —— 不支持的语言（zh）：绝不进入模型，抛结构化错误，由上层走本地摘要 ——
   reset();
   stubApi(async () => okSession());
-  await ai.summarizeWithNano(text, { ...base, outputLanguage: 'zh' }, { title: '标题' });
-  assert.equal(calls[0].outputLanguage, undefined, 'zh 不应出现在参数里');
-  // 逐页上下文必须走 summarize()，绝不能进 create() —— 否则 session 缓存失效
+  await assert.rejects(
+    () => ai.summarizeWithNano(text, { ...base, outputLanguage: 'zh' }, { title: '标题' }),
+    (err) => err.code === 'UNSUPPORTED_OUTPUT_LANGUAGE',
+    'zh 应被挡在模型之前'
+  );
+  assert.equal(calls.length, 0, 'zh 不应调用 create()');
+  assert.equal(availCalls.length, 0, 'zh 不应调用 availability()');
+
+  reset();
+  await assert.rejects(
+    () => ai.summarizeWithNano(text, { ...base, outputLanguage: 'ko' }, {}),
+    (err) => err.code === 'UNSUPPORTED_OUTPUT_LANGUAGE'
+  );
+
+  // —— 支持的语言（en）：必须显式把 outputLanguage 传给 create()，绝不省略 ——
+  reset();
+  stubApi(async () => okSession());
+  await ai.summarizeWithNano(text, { ...base, outputLanguage: 'en' }, { title: '标题' });
+  assert.equal(calls.length, 1, 'en 应创建一次 session');
+  assert.equal(calls[0].outputLanguage, 'en', 'en 必须显式传给 create()');
   assert.equal(calls[0].sharedContext, undefined, 'create() 不应带 sharedContext（会破坏 session 复用）');
-  assert.ok(sumCalls[0].opts.context.includes('简体中文'), 'zh 应改用 summarize 的 context 提示');
   assert.ok(sumCalls[0].opts.context.includes('标题'), '网页标题应随每次调用传入');
 
-  // en 在白名单 → 正常传
+  // —— getAvailability：配置语言不受支持时直接返回提示，不触碰 API ——
   reset();
-  await ai.summarizeWithNano(text, { ...base, outputLanguage: 'en' }, { title: '标题' });
-  assert.equal(calls[0].outputLanguage, 'en', 'en 应正常传递');
+  stubApi(async () => okSession());
+  const avZh = await ai.getAvailability({ outputLanguage: 'zh' });
+  assert.equal(avZh.availability, 'language-unsupported', 'zh 应返回 language-unsupported');
+  assert.equal(avZh.supported, false);
+  assert.ok(/本地抽取/.test(avZh.message), '应提示改走本地抽取式摘要');
+  assert.equal(availCalls.length, 0, '不支持的语言不应调用 availability()');
 
-  // 严格校验拒绝 outputLanguage → 应自动去掉参数重试，而不是整个失败
+  // —— getAvailability：支持的语言必须把 outputLanguage 传给 availability() ——
   reset();
-  stubApi(async (opts) => {
-    if (opts.outputLanguage) {
-      throw new Error('Unsupported Summarizer API languages were specified, and the request was aborted.');
-    }
-    return okSession();
-  });
-  const res = await ai.summarizeWithNano(text, { ...base, outputLanguage: 'en' }, { title: '标题' });
-  assert.equal(calls.length, 2, '应在去掉 outputLanguage 后重试一次');
-  assert.equal(calls[1].outputLanguage, undefined, '重试时不应再带 outputLanguage');
-  assert.ok(res.summary.includes('要点'), '重试后应拿到摘要');
+  const avEn = await ai.getAvailability({ outputLanguage: 'en' });
+  assert.equal(avEn.availability, 'available');
+  assert.equal(availCalls.length, 1, 'en 应调用 availability()');
+  assert.equal(availCalls[0].outputLanguage, 'en', 'availability() 必须显式声明 outputLanguage');
 
+  // —— 旧版 API（window.ai.summarizer）不认识 outputLanguage 时才退回最小参数集 ——
+  reset();
   delete globalThis.Summarizer;
-  ok('outputLanguage 白名单 + 语言报错自动重试');
+  globalThis.window = { ai: { summarizer: {
+    capabilities: async () => ({ available: 'readily' }),
+    create: async (opts) => {
+      calls.push(opts);
+      if (opts.outputLanguage) throw new Error('outputLanguage is not a valid parameter');
+      return okSession();
+    },
+  } } };
+  const legacy = await ai.summarizeWithNano(text, { ...base, outputLanguage: 'en' }, { title: '标题' });
+  assert.equal(calls.length, 2, '旧版 API 应在去掉 outputLanguage 后重试一次');
+  assert.equal(calls[1].outputLanguage, undefined, '旧版重试不带 outputLanguage');
+  assert.ok(legacy.summary.includes('要点'));
+
+  delete globalThis.window;
+  delete globalThis.Summarizer;
+  ok('outputLanguage：不支持的语言不走 AI / 支持的语言显式声明 / 旧版 API 兼容');
 }
 
 /* ── 10. Session 复用：换网页不再重新加载模型 ──────────── */
 {
   const base = {
     summaryType: 'key-points', summaryLength: 'medium', summaryFormat: 'markdown',
-    maxInputChars: 12000, mapReduceThreshold: 9000, outputLanguage: 'zh',
+    maxInputChars: 12000, mapReduceThreshold: 9000, outputLanguage: 'en',
   };
   const text = '这是一段足够长的中文正文，用来触发一次真实的摘要调用。'.repeat(30);
 

@@ -1,6 +1,6 @@
 {
   "name": "paperplane",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "type": "module",
   "description": "Chrome MV3 extension: one-click local-AI page summary to a Telegram channel",

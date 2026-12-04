@@ -33,7 +33,7 @@ export const DEFAULTS = {
   summaryType: 'key-points',   // key-points | tl;dr | teaser | headline
   summaryLength: 'medium',     // short | medium | long
   summaryFormat: 'markdown',   // markdown | plain-text
-  outputLanguage: 'zh',        // 输出语言提示
+  outputLanguage: 'zh',        // 输出语言；zh 不受 Chrome 内置 AI 支持 → 走本地抽取式（保持中文原句）
   maxInputChars: 12000,        // 单次送入 Nano 的字符上限
   mapReduceThreshold: 9000,    // 超过则先分段 tldr 再汇总 key-points
 

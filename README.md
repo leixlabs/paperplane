@@ -174,6 +174,8 @@ tools/gen_icons.py             零依赖 PNG 图标生成
 
 改动摘要类型 / 输出语言会产生新的 key，自然重建；设置页保存时也会主动丢弃旧 session。
 
+**8.1 输出语言是硬约束，`zh` 改走本地抽取式。** Chrome 内置 AI 的 Summarizer 只支持 `de / en / es / fr / ja`。中文（`zh`）两头堵：传了会 abort（`Unsupported Summarizer API languages`），新版 Chrome 又不允许省略（`No output language was specified…`）。因此 `zh` 不再尝试内置 AI，而是直接走本地抽取式摘要（抽取原文句子、保持中文）；内置 AI 只服务受支持的语言。白名单与判断集中在 `src/lib/languages.js`，offscreen 引擎层与 background 编排层共用，避免各写一份。
+
 **9. 视频页走 meta 简介，不走 DOM。** B 站这类页面 DOM 里只有播放器和周边 UI，没有正文。提取器识别 `og:type=video*`（或视频站域名 + `/video/`、`watch?v=` 等路径）后，改用「标题 + UP 主 + 简介」当正文，并剥掉「视频播放量 / 弹幕量 / 投硬币枚数」这类统计尾巴。同时加了一条通用的 UI 提示过滤（「查找并连接设备」「本地网络访问权限」「刷新页面即可」…），避免播放器遮罩在任何站点上被误当正文。连简介都没有的视频页会明确报错，而不是发一堆 UI 文案出去。
 
 **10. 硬编码 Token 的取舍。** 自家插件写死 token 免了整条后端链路，但要知道：token 明文存在扩展目录里，能被同机进程读到；`chrome.storage.local` 同样是明文。别把带这个 token 的 crx 传给别人。
@@ -201,7 +203,8 @@ tools/gen_icons.py             零依赖 PNG 图标生成
 | 一直显示 `···` 且模型没反应 | 首次调用在下载模型（1~2GB），看悬停文案的百分比。之后同一组参数会复用 session，不再重复加载 |
 | 摘要里混进「本地网络访问权限」「查找并连接设备」 | 视频页（B 站等）没有正文，抓到了播放器遮罩。已改为走 meta 简介；若仍出现说明该站未被识别为视频页，检查 `og:type` |
 | 「这是视频页，但没有可摘要的标题/简介」 | 该视频没有简介，视频本体无法离线提取，属预期行为 |
-| 「Unsupported Summarizer API languages」 | 输出语言选了 Chrome 白名单外的（如 `zh`）。插件会自动省略该参数、让模型跟随原文输出；若仍报错，设置页改选 `English` |
+| 「No output language was specified in a Summarizer API request」 | 新版 Chrome 要求 `availability()` / `create()` 显式声明输出语言，且只认 `de / en / es / fr / ja`。选 `zh` 时插件不再省略参数（那会触发此报错），而是直接改走本地抽取式摘要（输出中文原句）；想用内置 AI 生成摘要，设置页改选受支持的语言 |
+| 「Unsupported Summarizer API languages」 | 同上：`zh` 不在 Chrome 内置 AI 输出语言白名单内。插件已不再传该参数给模型，会自动走本地抽取式摘要；要 AI 摘要请选 `English / 日本語 / Deutsch / Español / Français` |
 | 徽标 `SKIP`，什么都没发 | 开了本地去重且该地址发过。设置页「过滤与去重」可关闭，或「清空历史」后重发 |
 | 徽标停在 `2/3`（红色） | 这一批里有 1 篇失败，其余照常发出。悬停看第一篇的原因，失败详情另有一条通知 |
 | 悬停提示「该页面已在队列中」 | 同一个网址连点了两次，第二次被队列去重，不会发出两条一样的消息 |

@@ -366,7 +366,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === 'L2T_PROBE_AI') {
-    probeAI()
+    (async () => {
+      const settings = await loadSettings();
+      return probeAI(settings);
+    })()
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, message: String(err?.message || err) }));
     return true;

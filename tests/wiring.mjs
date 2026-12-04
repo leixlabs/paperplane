@@ -179,6 +179,12 @@ assert.ok(text.includes('*Chrome 内置 AI 的现状与限制*'), '标题应加�
 assert.ok(text.includes('• '), '应包含要点圆点');
 assert.ok(text.includes('🔗 https://blog\\.example\\.com'), '链接应被转义');
 assert.ok(text.includes('本地启发式'), '内置 AI 不可用时应自动降级并在页脚标注');
+// 默认 outputLanguage='zh' 不受内置 AI 支持 → 应直接走本地抽取式，且提示原因
+assert.match(
+  badge.titles.slice(-1)[0],
+  /输出语言/,
+  'zh 不应尝试内置 AI，悬停应说明输出语言不受支持：' + badge.titles.slice(-1)[0]
+);
 assert.ok(!text.includes('**'), '不应残留双层星号');
 
 // MarkdownV2 实体配平

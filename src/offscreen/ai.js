@@ -11,6 +11,16 @@
  *   旧（Chrome 127~130）：window.ai.summarizer.{capabilities,create}
  */
 import { chunkByParagraph, truncate, normalizeSpace } from '../lib/text.js';
+import {
+  SUPPORTED_OUTPUT_LANGS,
+  normalizeLang,
+  resolveOutputLanguage,
+  isSupportedOutputLanguage,
+  describeSupportedLanguages,
+} from '../lib/languages.js';
+
+// 兼容旧的导出位置（历史上白名单定义在本文件里）
+export { SUPPORTED_OUTPUT_LANGS };
 
 const MAX_CHUNKS = 6;
 const CHUNK_MIN = 2500;
@@ -42,12 +52,13 @@ function sessionKey(o) {
 
 /** 从 settings 推导 create() 参数（不含任何随页面变化的内容） */
 function sessionOpts(settings = {}) {
-  const lang = String(settings.outputLanguage || '').toLowerCase();
   return {
     type: apiType(settings.summaryType),
     length: settings.summaryLength || 'medium',
     format: settings.summaryFormat || 'markdown',
-    language: SUPPORTED_OUTPUT_LANGS.has(lang) ? lang : '',
+    // 不支持的语言在 summarizeWithNano 入口就被拦下、改走本地摘要，
+    // 能走到这里的 language 一定在白名单内（或为空，仅用于探活）。
+    language: resolveOutputLanguage(settings.outputLanguage),
   };
 }
 
@@ -94,12 +105,12 @@ export function disposeSessions() {
   for (const key of [...sessions.keys()]) dropSession(key);
 }
 
-/**
- * Chrome 内置 AI 的 outputLanguage 白名单（由 API 报错信息给出）。
- * 传白名单外的值（zh / ko / ru …）会让整个 create() 请求 abort。
- * 中文等语言改为「不传该参数」，让模型跟随输入语言输出，效果反而更好。
+/*
+ * Chrome 内置 AI 的 outputLanguage 白名单见 `src/lib/languages.js`。
+ * 传白名单外的值（zh / ko / ru …）会让 create() 直接 abort；而新版 Chrome
+ * 又不允许省略该参数。所以白名单外的语言由上层改走本地抽取式摘要，
+ * 不再「省略参数碰运气」。
  */
-export const SUPPORTED_OUTPUT_LANGS = new Set(['de', 'en', 'es', 'fr', 'ja']);
 
 /** Summarizer type 取值映射：内部 tl;dr → API 的 tldr */
 function apiType(type) {
@@ -133,8 +144,28 @@ function withTimeout(promise, ms, label) {
   return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
 }
 
-/** 查询可用性，返回归一化结果 */
-export async function getAvailability() {
+/**
+ * 查询可用性，返回归一化结果。
+ * @param {{outputLanguage?:string}} [settings] 传入后会把输出语言显式声明给 availability()，
+ *   避免 Chrome 报 "No output language was specified in a Summarizer API request"。
+ */
+export async function getAvailability(settings = {}) {
+  const configured = settings.outputLanguage;
+  const lang = normalizeLang(configured);
+  const hasLang = configured !== undefined && configured !== null && String(configured).trim() !== '';
+
+  // 配置的输出语言 Chrome 内置 AI 不支持：不必探测模型，直接告知改走本地摘要
+  if (hasLang && !isSupportedOutputLanguage(lang)) {
+    return {
+      supported: false,
+      apiVersion: 'none',
+      availability: 'language-unsupported',
+      message:
+        `输出语言「${configured}」不在 Chrome 内置 AI 支持范围（仅 ${describeSupportedLanguages()}）。` +
+        '将改用本地抽取式摘要（抽取原句、保持原文语言）。',
+    };
+  }
+
   const found = newApi();
   if (!found) {
     return {
@@ -145,9 +176,12 @@ export async function getAvailability() {
     };
   }
 
+  // 新版 Chrome 要求显式声明输出语言；没配置时退回 en，避免触发上述告警
+  const probeOpts = { outputLanguage: resolveOutputLanguage(configured) || 'en' };
+
   try {
     if (found.kind === 'new') {
-      const raw = await found.api.availability();
+      const raw = await found.api.availability(probeOpts);
       return {
         supported: true,
         apiVersion: 'new',
@@ -195,12 +229,24 @@ function describeAvailability(a) {
  * @param {(p:object)=>void} onProgress
  */
 async function createSummarizer(opt, onProgress) {
-  const found = newApi();
-  if (!found) throw new Error('Summarizer API 不可用');
-
   const type = apiType(opt.type);
   const length = opt.length || 'medium';
   const format = opt.format || 'markdown';
+  const lang = resolveOutputLanguage(opt.language);
+
+  // 新版 Chrome 强制 create() 显式声明 outputLanguage，且只接受白名单内的语言。
+  // 不支持的语言（如 zh）在这里直接拒绝，交由上层改走本地抽取式摘要，
+  // 而不是省略参数（会报 "No output language was specified"）。
+  if (!isSupportedOutputLanguage(lang)) {
+    const err = new Error(
+      `内置 AI 不支持输出语言「${opt.language || '未指定'}」（仅支持 ${describeSupportedLanguages()}）`
+    );
+    err.code = 'UNSUPPORTED_OUTPUT_LANGUAGE';
+    throw err;
+  }
+
+  const found = newApi();
+  if (!found) throw new Error('Summarizer API 不可用');
 
   const monitor = (m) => {
     try {
@@ -211,36 +257,25 @@ async function createSummarizer(opt, onProgress) {
     } catch { /* 老版本无 monitor */ }
   };
 
-  // outputLanguage 只接受白名单里的语言码，传别的（比如 zh）会让整个请求 abort：
-  // "Unsupported Summarizer API languages were specified, and the request was aborted"
-  const lang = (opt.language || '').toLowerCase();
-  const canSetLang = SUPPORTED_OUTPUT_LANGS.has(lang);
-  if (opt.language && !canSetLang) {
-    console.warn(
-      `[paperplane] outputLanguage="${opt.language}" 不在 Chrome 内置 AI 支持列表 ` +
-      `[${[...SUPPORTED_OUTPUT_LANGS].join(', ')}] 中，本次不传该参数，由模型跟随输入语言输出。`
-    );
-  }
-
   // 注意：这里刻意不传 sharedContext。它是 create() 参数的一部分，
   // 一旦塞进网页标题/站点名，每个页面都会变成新的参数组合，session 缓存
   // 就失效了。逐页上下文统一走 summarize(text, { context })。
-  const rich = { type, length, format, monitor };
-  if (canSetLang) rich.outputLanguage = lang;
+  //
+  // outputLanguage 必须显式带上（新版 Chrome 缺省即报错），此处 lang 一定在白名单内。
+  const rich = { type, length, format, monitor, outputLanguage: lang };
 
-  const minimal = { type, length, format, monitor };
-
-  const attempt = async (params) => {
-    if (found.kind === 'new') return found.api.create(params);
-    return found.api.create(params);
-  };
+  const attempt = (params) => found.api.create(params);
 
   try {
     return await withTimeout(attempt(rich), 240000, '创建摘要器');
   } catch (err) {
-    // 参数不被识别 / 语言不支持（旧 API 不认识 outputLanguage，新 API 拒绝白名单外语言）
-    // → 一律退回最小参数集重试，别让整个 AI 调用废掉
-    if (/not a valid|unrecognized|invalid|unsupported|language/i.test(String(err?.message))) {
+    // 旧版 API（window.ai.summarizer）可能不认识 outputLanguage 等参数，
+    // 退回最小参数集重试。新版 API 不允许省略输出语言，所以不做这种降级。
+    if (
+      found.kind === 'legacy' &&
+      /not a valid|unrecognized|invalid|unknown|unsupported|language|parameter/i.test(String(err?.message))
+    ) {
+      const minimal = { type, length, format, monitor };
       return await withTimeout(attempt(minimal), 240000, '创建摘要器');
     }
     throw err;
@@ -268,6 +303,16 @@ async function runSummarize(summarizer, text, context) {
  * @param {(p:object)=>void} onProgress
  */
 export async function summarizeWithNano(rawText, settings, page = {}, onProgress) {
+  // 输出语言不受 Chrome 内置 AI 支持时，绝不进入模型：直接抛结构化错误，
+  // 由 ai-bridge 捕获后改走本地抽取式摘要（中文页面 → 中文原句）。
+  if (!isSupportedOutputLanguage(settings?.outputLanguage)) {
+    const err = new Error(
+      `内置 AI 不支持输出语言「${settings?.outputLanguage || '未指定'}」（仅支持 ${describeSupportedLanguages()}），请改用本地抽取式摘要`
+    );
+    err.code = 'UNSUPPORTED_OUTPUT_LANGUAGE';
+    throw err;
+  }
+
   const text = normalizeSpace(rawText);
   if (text.length < 60) throw new Error('正文过短，无法摘要');
 
@@ -280,7 +325,6 @@ export async function summarizeWithNano(rawText, settings, page = {}, onProgress
     // 视频页没有正文，送进去的是标题+简介。不说清楚的话模型会当成残缺文章，
     // 输出「文章未给出足够信息」之类的废话。
     page.videoPage ? '这是一个视频页面，下面的内容是该视频的标题与简介，不是文章正文。请据此概括这个视频讲了什么。' : '',
-    settings.outputLanguage === 'zh' ? '请用简体中文输出。' : '',
   ].filter(Boolean).join('\n');
 
   const opts = sessionOpts(settings);
